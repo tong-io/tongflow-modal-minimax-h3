@@ -1,25 +1,19 @@
-"""A/B attention backends and distill families on the deployed app.
+"""A/B tela sampling configs on the deployed app.
 
-Every run bills Modal on the deployed GPU (B200 by default). Runs go to a
+Every run bills Modal on the deployed GPU (RTX PRO 6000). Runs go to a
 private container pool (max 1 container, 30 s scaledown) so they share one
-warm boot without touching the production pool's scaledown setting. The first
-run pays the cold boot + weight load: keep a throwaway baseline first. It uses
-seed+1, because ComfyUI caches identical graphs and would otherwise answer a
-repeat of it from cache in 0 s.
+warm container. The first run pays the cold boot: keep a throwaway baseline
+first (it uses seed+1).
 
-Each run is "<attn>/<distill>", attn in core | spark | vsa | dense, distill
-in pi | pdd | turbo | base (pi: FL2VA slots only, t2v here). vsa needs the
-gate on the volume
-(`H3_VSA=1 modal run download.py::download`). Same seed throughout, so the
-clips are directly comparable.
+Each run is "<sampling>/<attention>", sampling in fast | base, attention in
+spark | dense. Same seed throughout, so the clips are directly comparable.
 
   python bench.py --image ref.png --prompt "<Picture 1> ..."          # plan
   python bench.py --image ref.png --prompt "<Picture 1> ..." --yes    # run
   python bench.py --slot t2v --prompt "A corgi ..." --yes             # FL2VA
-  python bench.py --slot t2v --prompt "..." --runs dense/pi,dense/pi,spark/pi,core/pi,core/pdd --yes
 
-Writes <out>/<n>-<attn>-<distill>.mp4 plus results.json with client wall
-time and the decoded audio levels (mean -inf dB = silent track).
+Writes <out>/<n>-<sampling>-<attention>.mp4 plus results.json with client
+wall time and the decoded audio levels (mean -inf dB = silent track).
 """
 
 from __future__ import annotations
@@ -35,8 +29,7 @@ import time
 from pathlib import Path
 
 APP = Path(__file__).resolve().parent.name
-DEFAULT_RUNS = "core/pdd,core/pdd,spark/pdd,vsa/pdd,dense/pdd"
-DEFAULT_RUNS_T2V = "dense/pi,dense/pi,spark/pi,core/pi,core/pdd"
+DEFAULT_RUNS = "fast/spark,fast/spark,fast/dense,base/spark"
 SLOTS = {"refs": "refs_gen_video", "t2v": "text_gen_video"}
 
 
@@ -62,18 +55,17 @@ def main() -> None:
     ap.add_argument("--prompt", required=True)
     ap.add_argument("--duration", type=float, default=5.0)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--runs", help=f"default refs: {DEFAULT_RUNS}; t2v: {DEFAULT_RUNS_T2V}")
-    ap.add_argument("--pi-steps", type=int, choices=(2, 4))
-    ap.add_argument("--vsa-sparsity", type=float)
+    ap.add_argument("--runs", default=DEFAULT_RUNS)
     ap.add_argument("--out", type=Path, default=Path("bench-out"))
     ap.add_argument("--yes", action="store_true", help="actually run (bills Modal)")
     args = ap.parse_args()
 
-    runs_spec = args.runs or (DEFAULT_RUNS_T2V if args.slot == "t2v" else DEFAULT_RUNS)
-    runs = [tuple(r.strip().split("/")) for r in runs_spec.split(",") if r.strip()]
+    runs = [tuple(r.strip().split("/")) for r in args.runs.split(",") if r.strip()]
     for r in runs:
         if len(r) != 2:
-            ap.error(f"run {'/'.join(r)!r} is not <attn>/<distill>")
+            ap.error(f"run {'/'.join(r)!r} is not <sampling>/<attention>")
+        if r[0] not in ("fast", "base") or r[1] not in ("spark", "dense"):
+            ap.error(f"run {'/'.join(r)!r}: sampling is fast|base, attention spark|dense")
     payload: dict = {"text": args.prompt, "duration": args.duration, "seed": args.seed}
     if args.slot == "refs":
         if not args.image:
@@ -85,8 +77,8 @@ def main() -> None:
         }]
 
     print(f"{APP}.{SLOTS[args.slot]}  {args.duration:g}s  seed={args.seed}")
-    for i, (attn, distill) in enumerate(runs):
-        print(f"  {i}: attn={attn} distill={distill}"
+    for i, (sampling, attn) in enumerate(runs):
+        print(f"  {i}: sampling={sampling} attention={attn}"
               + ("  (cold boot, timing not comparable)" if i == 0 else ""))
     if not args.yes:
         print("Dry run. Re-run with --yes to execute; every run bills Modal.")
@@ -100,12 +92,8 @@ def main() -> None:
     method = getattr(cls(), SLOTS[args.slot])
     args.out.mkdir(parents=True, exist_ok=True)
     results = []
-    for i, (attn, distill) in enumerate(runs):
-        params: dict = {"attn": attn, "distill": distill}
-        if args.vsa_sparsity is not None:
-            params["vsa_sparsity"] = args.vsa_sparsity
-        if args.pi_steps is not None:
-            params["pi_steps"] = args.pi_steps
+    for i, (sampling, attn) in enumerate(runs):
+        params: dict = {"fast": sampling == "fast", "spark": attn == "spark"}
         t0 = time.monotonic()
         try:
             seed = args.seed + 1 if i == 0 else args.seed
@@ -113,10 +101,10 @@ def main() -> None:
         except Exception as e:  # keep the remaining runs going
             out = {"success": False, "error": f"{type(e).__name__}: {e}"}
         wall = time.monotonic() - t0
-        row = {"run": i, "attn": attn, "distill": distill, "wall_s": round(wall, 1),
+        row = {"run": i, "sampling": sampling, "attention": attn, "wall_s": round(wall, 1),
                "cold": i == 0, "success": bool(out.get("success"))}
         if row["success"]:
-            path = args.out / f"{i}-{attn}-{distill}.mp4"
+            path = args.out / f"{i}-{sampling}-{attn}.mp4"
             path.write_bytes(base64.b64decode(out["video"]["bytesBase64"]))
             row.update(file=str(path), **_audio_levels(path))
         else:
@@ -125,12 +113,12 @@ def main() -> None:
         print(json.dumps(row, ensure_ascii=False), flush=True)
         (args.out / "results.json").write_text(json.dumps(results, indent=2))
 
-    print("\nrun  attn     distill  wall_s  audio(mean/max dB)")
+    print("\nrun  sampling attention wall_s  audio(mean/max dB)")
     for r in results:
         audio = f"{r.get('mean_volume')}/{r.get('max_volume')}" if r["success"] else "FAILED"
-        print(f"{r['run']:>3}  {r['attn']:<8} {r['distill']:<8} {r['wall_s']:>6}"
+        print(f"{r['run']:>3}  {r['sampling']:<8} {r['attention']:<9} {r['wall_s']:>6}"
               f"{'*' if r['cold'] else ' '} {audio}")
-    print("* includes cold boot + weight load")
+    print("* includes cold boot")
 
 
 if __name__ == "__main__":
