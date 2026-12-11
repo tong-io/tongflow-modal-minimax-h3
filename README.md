@@ -23,9 +23,9 @@ plain speed or cost, fal's hosted H3 Max wins outright.
 | `audio-image-gen-video` | Ref2VA | image + audio (duration follows the audio) |
 | `refs-gen-video` **(default)** | Ref2VA omni-reference | text + ≤9 images + ≤3 videos + ≤3 audio clips (≤12 files; audio never alone) |
 
-The three FL2VA slots sample with **pi-H3 1.5** (4 steps, no video VAE decode,
-see below); the three Ref2VA slots with the **PDD 8-step** LoRA. Both can be
-switched off per run under the node's Advanced section.
+All six slots sample with the **PDD 8-step** LoRA by default. The three FL2VA
+slots can opt into **pi-H3 1.5** (2–4 steps, no video VAE decode, see below)
+per run under the node's Advanced section, or by default with `H3_PI=1`.
 
 Output is always a single `video/mp4` with the stereo track muxed in.
 
@@ -179,7 +179,7 @@ is **derived from the active LoRA** — 6/3 for the 768p-trained variants, 12/3
 un-distilled path. `H3_SHIFT_VIDEO` / `H3_SHIFT_AUDIO` override that, and are
 only needed for a LoRA `deploy.py` does not know about.
 
-**`H3_PI` is the FL2VA default: pi-H3 1.5** —
+**`H3_PI` (off by default) is the experimental FL2VA alternative: pi-H3 1.5** —
 [Lakonik/pi-H3](https://huggingface.co/Lakonik/pi-H3) (shipped 2026-12-02,
 MiniMax H3 community licence like the base weights), run through
 [ComfyUI-piFlow](https://github.com/Lakonik/ComfyUI-piFlow) v1.4.3 (pinned by
@@ -191,9 +191,8 @@ the official `pi-H3-1_5-DWD` workflow: `Load LakonLab Adapter` →
 `final_step_size_scale` 0.5) → `DWD Decode`; audio still goes through the
 audio VAE. There is no Ref2VA adapter, so the Ref2VA slots stay on PDD.
 
-- `H3_PI_STEPS` (4) picks the adapter; the node's Advanced section offers 4 or
-  2 per run, and a **pi-H3 fast sampling** toggle that hands the run back to
-  PDD / base.
+- The node's Advanced section has a **pi-H3 fast sampling** toggle (off unless
+  `H3_PI=1`) and a 4 / 2 step choice; `H3_PI_STEPS` (4) sets the default.
 - `H3_PI_ATTN` (**dense**): the pi-H3 authors report that ComfyUI's built-in
   Sol-Attn, which quantizes, visibly degrades pi-H3. `spark` (ComfyUI v0.48's
   Spark-Attn selection, which they rate closest to dense) and `core` are there
@@ -204,8 +203,8 @@ audio VAE. There is no Ref2VA adapter, so the Ref2VA slots stay on PDD.
   (above) do best, short or loose ones can come out worse than PDD.
 - Authors' numbers (B200, 1344×768, 5 s): 2-step 3.8 s, 4-step 7.3 s with
   their Spark-Attn. Not yet measured here.
-- `H3_TURBO=1` also takes the FL2VA slots, so it switches pi-H3 off;
-  `H3_PI=1` together with `H3_TURBO=1` raises at deploy time.
+- `H3_PI=1` together with `H3_TURBO=1` raises at deploy time: both claim the
+  FL2VA slots.
 
 ## Test runbook (run these yourself — every step below bills Modal)
 

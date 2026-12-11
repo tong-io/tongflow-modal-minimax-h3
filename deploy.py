@@ -12,11 +12,11 @@ task checkpoints:
   ``audio-image-gen-video`` (image + voice), ``refs-gen-video``
   (omni-reference: <=9 images + <=3 videos + <=3 audio clips, <=12 files).
 
-The FL2VA slots default to pi-H3 1.5 (Lakonik/pi-H3, ComfyUI-piFlow): a
-4-step distillation whose DWD head predicts the video pixels at the last step,
-so the video VAE decode is skipped too. The Ref2VA slots, which pi-H3 does not
-cover, default to the PDD 8-step LoRA with ComfyUI's own BlockSparseAttention
-(Sol-Attn selection on comfy-kitchen's CUDA kernels; needs a cu130 torch).
+All six slots default to the PDD 8-step LoRA with ComfyUI's own
+BlockSparseAttention (Sol-Attn selection on comfy-kitchen's CUDA kernels;
+needs a cu130 torch). The FL2VA slots can opt into pi-H3 1.5 (Lakonik/pi-H3,
+ComfyUI-piFlow): a 2/4-step distillation whose DWD head predicts the video
+pixels at the last step, so the video VAE decode is skipped too.
 
 The API graphs are built programmatically (not from a workflow.json): the
 official t2v template wraps the pipeline in a UI subgraph, and Ref2VA needs a
@@ -65,18 +65,19 @@ where the deploy shell's environment is absent — re-deploy after changing:
                            base, not our pruned int8 — A/B before enabling.
   H3_TURBO_REF_STEPS       Ref2VA turbo steps, default 4 (distill NFE).
   H3_TURBO_REF_LORA        Ref2VA LoRA filename, must match download.py.
-  H3_PI                    ON by default: the three FL2VA slots run pi-H3 1.5
-                           (4-step DWD adapter, no video VAE decode). Set "0"
-                           to hand them back to PDD. Choosing H3_TURBO opts
-                           the FL2VA slots out of pi-H3 as well.
+  H3_PI                    OFF by default. "1" makes pi-H3 1.5 (DWD adapter,
+                           no video VAE decode) the default for the three
+                           FL2VA slots; either way a run can opt in or out
+                           with the node's Advanced "pi" toggle. Cannot be
+                           combined with H3_TURBO.
   H3_PI_STEPS              2 or 4 (default 4); selects the pi-H3 adapter.
   H3_PI_ATTN               attention on the pi-H3 path, default "dense": the
                            pi-H3 authors report that ComfyUI's built-in
                            (quantizing) Sol-Attn visibly degrades pi-H3. "spark"
                            / "core" trade some quality for speed — A/B with
                            bench.py before switching.
-  H3_PDD                   ON by default: the Ref2VA slots (and the FL2VA ones
-                           when pi-H3 is off) run the Alibaba PAI PDD Acc
+  H3_PDD                   ON by default: FL2VA and Ref2VA slots run the
+                           Alibaba PAI PDD Acc
                            LoRAs at 8 NFE (measured 1.85x on Ref2VA). Set "0"
                            for the un-distilled 20-step path. Choosing
                            H3_TURBO / H3_TURBO_REF opts out of PDD instead of
@@ -153,21 +154,21 @@ def _adv(name: str, default):
 # control is absent there and falls back to the plugin default.
 TONGFLOW_SLOT_PARAMS = {
     "text-gen-video": {
-        "pi": {"type": "boolean", "default": True, "label": "pi-H3 fast sampling", "description": "pi-H3 1.5 distilled path (2-4 steps). Off = PDD or full base sampling below."},
+        "pi": {"type": "boolean", "default": False, "label": "pi-H3 fast sampling", "description": "Experimental pi-H3 1.5 distilled path (2-4 steps, prompt-sensitive). Off = PDD or full base sampling below."},
         "pi_steps": {"type": "select", "options": [4, 2], "default": 4, "label": "Steps (pi-H3)", "description": "4 is finer, 2 is about twice as fast."},
         "steps": {"type": "integer", "default": 20, "min": 4, "max": 60, "label": "Steps (base)", "description": "Used when PDD fast sampling is off."},
         "pdd_steps": {"type": "integer", "default": 8, "min": 2, "max": 16, "label": "Steps (PDD)", "description": "Used on the distilled fast path."},
         "pdd": {"type": "boolean", "default": True, "label": "PDD fast sampling", "description": "Distilled 8-step LoRA path. Off = full base sampling (slower, sometimes finer)."},
     },
     "image-gen-video": {
-        "pi": {"type": "boolean", "default": True, "label": "pi-H3 fast sampling", "description": "pi-H3 1.5 distilled path (2-4 steps). Off = PDD or full base sampling below."},
+        "pi": {"type": "boolean", "default": False, "label": "pi-H3 fast sampling", "description": "Experimental pi-H3 1.5 distilled path (2-4 steps, prompt-sensitive). Off = PDD or full base sampling below."},
         "pi_steps": {"type": "select", "options": [4, 2], "default": 4, "label": "Steps (pi-H3)", "description": "4 is finer, 2 is about twice as fast."},
         "steps": {"type": "integer", "default": 20, "min": 4, "max": 60, "label": "Steps (base)", "description": "Used when PDD fast sampling is off."},
         "pdd_steps": {"type": "integer", "default": 8, "min": 2, "max": 16, "label": "Steps (PDD)", "description": "Used on the distilled fast path."},
         "pdd": {"type": "boolean", "default": True, "label": "PDD fast sampling", "description": "Distilled 8-step LoRA path. Off = full base sampling (slower, sometimes finer)."},
     },
     "image-image-gen-video": {
-        "pi": {"type": "boolean", "default": True, "label": "pi-H3 fast sampling", "description": "pi-H3 1.5 distilled path (2-4 steps). Off = PDD or full base sampling below."},
+        "pi": {"type": "boolean", "default": False, "label": "pi-H3 fast sampling", "description": "Experimental pi-H3 1.5 distilled path (2-4 steps, prompt-sensitive). Off = PDD or full base sampling below."},
         "pi_steps": {"type": "select", "options": [4, 2], "default": 4, "label": "Steps (pi-H3)", "description": "4 is finer, 2 is about twice as fast."},
         "steps": {"type": "integer", "default": 20, "min": 4, "max": 60, "label": "Steps (base)", "description": "Used when PDD fast sampling is off."},
         "pdd_steps": {"type": "integer", "default": 8, "min": 2, "max": 16, "label": "Steps (PDD)", "description": "Used on the distilled fast path."},
@@ -296,7 +297,9 @@ if _PI_ENV in ("1", "true", "on") and TURBO:
         "H3_PI cannot be combined with H3_TURBO: both claim the FL2VA slots. "
         "Pick one and re-deploy."
     )
-PI = (not TURBO) if _PI_ENV == "" else _PI_ENV in ("1", "true", "on")
+# Off by default (2026-12-11 decision: PDD stays the default); per-run opt-in
+# through the Advanced "pi" toggle works either way.
+PI = _PI_ENV in ("1", "true", "on")
 PI_STEPS = int(os.environ.get("H3_PI_STEPS") or 4)
 if PI_STEPS not in (2, 4):
     raise ValueError(f"H3_PI_STEPS must be 2 or 4, got {PI_STEPS}")
@@ -564,7 +567,7 @@ def _accel(fl2va: bool) -> dict:
         return {"distill_lora": None, "distill_steps": 0}
     if distill:
         raise ValueError(f"distill must be pi, pdd, turbo or base, got {distill!r}")
-    if fl2va and PI and _adv("pi", True):
+    if fl2va and _adv("pi", PI):
         return _pi_accel()
     if PDD and _adv("pdd", True):
         return {"distill_lora": PDD_FL2VA_LORA if fl2va else PDD_REF2VA_LORA,
