@@ -1,7 +1,7 @@
 {
     "plugin": {
         "name": "MiniMax-H3",
-        "description": "Self-hosted MiniMax-H3 33B video generation with native stereo audio (text / first+last frame / multi-image / omni-reference) on the tela C++/CUDA engine, RTX PRO 6000.",
+        "description": "Self-hosted MiniMax-H3 33B video generation with native stereo audio (text / first+last frame / multi-image / omni-reference) via headless ComfyUI.",
         "icon": "/plugins/tongflow-modal-minimax-h3.svg"
     },
     "env": [
@@ -27,14 +27,24 @@
             "description": "Max seconds to wait for a Modal call"
         },
         {
+            "key": "H3_GPU",
+            "default": "B200",
+            "description": "Modal GPU type. B200 (fastest) is the default; RTX-PRO-6000 is the budget option (~45% slower, ~12% cheaper per clip); H100/A100-80GB are quota fallbacks (pair with H3_TEXT_ENCODER_VARIANT=int8; A100 for short clips only)"
+        },
+        {
+            "key": "H3_TEXT_ENCODER_VARIANT",
+            "default": "nvfp4",
+            "description": "Text encoder quantization: nvfp4 (15.7 GB, Blackwell/B200 only) or int8 (27.1 GB, works everywhere)"
+        },
+        {
             "key": "H3_SHORT_EDGE",
             "default": "768",
             "description": "Output canvas short edge in pixels (model native 768). Lower for faster, cheaper drafts"
         },
         {
             "key": "H3_STEPS",
-            "default": "25",
-            "description": "Base sampling steps, used when the node's fast sampling is off"
+            "default": "20",
+            "description": "Sampling steps (official template default 20)"
         }
     ]
 }
