@@ -7,14 +7,16 @@ run pays the cold boot + weight load: keep a throwaway baseline first. It uses
 seed+1, because ComfyUI caches identical graphs and would otherwise answer a
 repeat of it from cache in 0 s.
 
-Each run is "<attn>/<distill>", attn in core | vsa | dense, distill
-in pdd | turbo | base. vsa needs the gate on the volume
+Each run is "<attn>/<distill>", attn in core | spark | vsa | dense, distill
+in pi | pdd | turbo | base (pi: FL2VA slots only, t2v here). vsa needs the
+gate on the volume
 (`H3_VSA=1 modal run download.py::download`). Same seed throughout, so the
 clips are directly comparable.
 
   python bench.py --image ref.png --prompt "<Picture 1> ..."          # plan
   python bench.py --image ref.png --prompt "<Picture 1> ..." --yes    # run
   python bench.py --slot t2v --prompt "A corgi ..." --yes             # FL2VA
+  python bench.py --slot t2v --prompt "..." --runs dense/pi,dense/pi,spark/pi,core/pi,core/pdd --yes
 
 Writes <out>/<n>-<attn>-<distill>.mp4 plus results.json with client wall
 time and the decoded audio levels (mean -inf dB = silent track).
@@ -33,7 +35,8 @@ import time
 from pathlib import Path
 
 APP = Path(__file__).resolve().parent.name
-DEFAULT_RUNS = "core/pdd,core/pdd,vsa/pdd,vsa/turbo,dense/pdd"
+DEFAULT_RUNS = "core/pdd,core/pdd,spark/pdd,vsa/pdd,dense/pdd"
+DEFAULT_RUNS_T2V = "dense/pi,dense/pi,spark/pi,core/pi,core/pdd"
 SLOTS = {"refs": "refs_gen_video", "t2v": "text_gen_video"}
 
 
@@ -59,13 +62,15 @@ def main() -> None:
     ap.add_argument("--prompt", required=True)
     ap.add_argument("--duration", type=float, default=5.0)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--runs", default=DEFAULT_RUNS)
+    ap.add_argument("--runs", help=f"default refs: {DEFAULT_RUNS}; t2v: {DEFAULT_RUNS_T2V}")
+    ap.add_argument("--pi-steps", type=int, choices=(2, 4))
     ap.add_argument("--vsa-sparsity", type=float)
     ap.add_argument("--out", type=Path, default=Path("bench-out"))
     ap.add_argument("--yes", action="store_true", help="actually run (bills Modal)")
     args = ap.parse_args()
 
-    runs = [tuple(r.strip().split("/")) for r in args.runs.split(",") if r.strip()]
+    runs_spec = args.runs or (DEFAULT_RUNS_T2V if args.slot == "t2v" else DEFAULT_RUNS)
+    runs = [tuple(r.strip().split("/")) for r in runs_spec.split(",") if r.strip()]
     for r in runs:
         if len(r) != 2:
             ap.error(f"run {'/'.join(r)!r} is not <attn>/<distill>")
@@ -99,6 +104,8 @@ def main() -> None:
         params: dict = {"attn": attn, "distill": distill}
         if args.vsa_sparsity is not None:
             params["vsa_sparsity"] = args.vsa_sparsity
+        if args.pi_steps is not None:
+            params["pi_steps"] = args.pi_steps
         t0 = time.monotonic()
         try:
             seed = args.seed + 1 if i == 0 else args.seed

@@ -9,10 +9,11 @@ volume, laid out as ComfyUI model dirs under /models/comfyui:
   diffusion_models/  H3 FL2VA + Ref2VA packed DiT (pruned int8 convrot, 21 GB each)
   text_encoders/     Qwen3-VL-32B H3 encoder (nvfp4 awq 15.7 GB or int8 27.1 GB)
   vae/               H3 video VAE (fp16, 5.2 GB) + audio VAE (fp32, 0.6 GB)
-  loras/             LightX2V Turbo distill LoRAs + Alibaba PAI PDD Acc
-                     LoRAs (ComfyUI exports, ~1.7-2.0 GB each; used only
-                     when the deploy sets H3_TURBO* / H3_PDD); with H3_VSA=1
-                     also the FastH3 VSA gate for H3_ATTN=vsa (3.6 GB)
+  loras/             pi-H3 1.5 DWD adapters (2- and 4-step, int8 convrot,
+                     2.2 GB each; the FL2VA default) + LightX2V Turbo
+                     distill LoRAs + Alibaba PAI PDD Acc LoRAs (ComfyUI
+                     exports, ~1.7-2.0 GB each); with H3_VSA=1 also the
+                     FastH3 VSA gate for H3_ATTN=vsa (3.6 GB)
 
 Comfy-Org/MiniMax-H3 is public; HF_TOKEN is only needed if it becomes gated.
 Set H3_TEXT_ENCODER_VARIANT=nvfp4 (default int8) to fetch the NVFP4 text
@@ -112,6 +113,13 @@ MODELS = [
         "MiniMax-H3-Ref2VA-Acc-8Step_pruned_comfy.safetensors",
     ),
 ]
+
+# pi-H3 1.5 DWD adapters (Lakonik/pi-H3, MiniMax H3 community licence),
+# the FL2VA default (H3_PI). int8 convrot builds that match the pruned int8
+# FL2VA base; both step counts so the per-run pi_steps switch needs no re-run.
+for _steps in (2, 4):
+    _name = f"pi_h3_1_5_{_steps}step_dwd_adapter_int8_convrot.safetensors"
+    MODELS.append(("Lakonik/pi-H3", _name, "loras", _name))
 
 # FastH3's 50 trained VSA gate matrices (3.6 GB), extracted from FastVideo's
 # VSA-DataFree checkpoint (FastVideo licence). Only the experimental

@@ -12,8 +12,11 @@ task checkpoints:
   ``audio-image-gen-video`` (image + voice), ``refs-gen-video``
   (omni-reference: <=9 images + <=3 videos + <=3 audio clips, <=12 files).
 
-Inference is accelerated with ComfyUI's own BlockSparseAttention (Sol-Attn
-selection on comfy-kitchen's CUDA kernels; needs a cu130 torch, see image).
+The FL2VA slots default to pi-H3 1.5 (Lakonik/pi-H3, ComfyUI-piFlow): a
+4-step distillation whose DWD head predicts the video pixels at the last step,
+so the video VAE decode is skipped too. The Ref2VA slots, which pi-H3 does not
+cover, default to the PDD 8-step LoRA with ComfyUI's own BlockSparseAttention
+(Sol-Attn selection on comfy-kitchen's CUDA kernels; needs a cu130 torch).
 
 The API graphs are built programmatically (not from a workflow.json): the
 official t2v template wraps the pipeline in a UI subgraph, and Ref2VA needs a
@@ -28,7 +31,7 @@ H3-Context-IR (MiniMax's hosted prompt rewriter) is not open source, so
 prompts are passed through verbatim; ``enhance_prompt`` is accepted and
 ignored.
 
-ComfyUI is pinned to the v0.35.0 release commit — see COMFY_COMMIT below.
+ComfyUI is pinned to the v0.48.0 release commit — see COMFY_COMMIT below.
 
 Env knobs (all optional). Read when `modal deploy` runs and baked into the
 image via _DEPLOY_ENV, because Modal re-imports this module in the container
@@ -62,13 +65,24 @@ where the deploy shell's environment is absent — re-deploy after changing:
                            base, not our pruned int8 — A/B before enabling.
   H3_TURBO_REF_STEPS       Ref2VA turbo steps, default 4 (distill NFE).
   H3_TURBO_REF_LORA        Ref2VA LoRA filename, must match download.py.
-  H3_PDD                   ON by default: BOTH FL2VA and Ref2VA slots run the
-                           Alibaba PAI PDD Acc LoRAs at 8 NFE (measured 1.85x
-                           on Ref2VA). Set "0" for the un-distilled 20-step
-                           path. Choosing H3_TURBO / H3_TURBO_REF opts out of
-                           PDD instead of colliding with it; setting H3_PDD=1
-                           *and* a turbo family raises at deploy time, since
-                           distillations do not stack.
+  H3_PI                    ON by default: the three FL2VA slots run pi-H3 1.5
+                           (4-step DWD adapter, no video VAE decode). Set "0"
+                           to hand them back to PDD. Choosing H3_TURBO opts
+                           the FL2VA slots out of pi-H3 as well.
+  H3_PI_STEPS              2 or 4 (default 4); selects the pi-H3 adapter.
+  H3_PI_ATTN               attention on the pi-H3 path, default "dense": the
+                           pi-H3 authors report that ComfyUI's built-in
+                           (quantizing) Sol-Attn visibly degrades pi-H3. "spark"
+                           / "core" trade some quality for speed — A/B with
+                           bench.py before switching.
+  H3_PDD                   ON by default: the Ref2VA slots (and the FL2VA ones
+                           when pi-H3 is off) run the Alibaba PAI PDD Acc
+                           LoRAs at 8 NFE (measured 1.85x on Ref2VA). Set "0"
+                           for the un-distilled 20-step path. Choosing
+                           H3_TURBO / H3_TURBO_REF opts out of PDD instead of
+                           colliding with it; setting H3_PDD=1 *and* a turbo
+                           family raises at deploy time, since distillations
+                           do not stack.
   H3_PDD_STEPS             PDD sampling steps, default 8 (distillation NFE).
   H3_PDD_FL2VA_LORA        PDD LoRA filenames, must match download.py.
   H3_PDD_REF2VA_LORA
@@ -83,6 +97,8 @@ where the deploy shell's environment is absent — re-deploy after changing:
                            SolAttn + cu128 build). "vsa" transplants FastH3's
                            trained VSA gate (Kablex Ref2VAVSAGatePatch, needs
                            `H3_VSA=1 modal run download.py::download`);
+                           "spark" runs the same node's Spark-Attn selection
+                           (key-grouped blocks, closer to dense; v0.48+);
                            "dense" runs no sparse patch (quality reference).
                            Also selectable per run via the hidden `attn`
                            param — see bench.py.
@@ -137,16 +153,22 @@ def _adv(name: str, default):
 # control is absent there and falls back to the plugin default.
 TONGFLOW_SLOT_PARAMS = {
     "text-gen-video": {
+        "pi": {"type": "boolean", "default": True, "label": "pi-H3 fast sampling", "description": "pi-H3 1.5 distilled path (2-4 steps). Off = PDD or full base sampling below."},
+        "pi_steps": {"type": "select", "options": [4, 2], "default": 4, "label": "Steps (pi-H3)", "description": "4 is finer, 2 is about twice as fast."},
         "steps": {"type": "integer", "default": 20, "min": 4, "max": 60, "label": "Steps (base)", "description": "Used when PDD fast sampling is off."},
         "pdd_steps": {"type": "integer", "default": 8, "min": 2, "max": 16, "label": "Steps (PDD)", "description": "Used on the distilled fast path."},
         "pdd": {"type": "boolean", "default": True, "label": "PDD fast sampling", "description": "Distilled 8-step LoRA path. Off = full base sampling (slower, sometimes finer)."},
     },
     "image-gen-video": {
+        "pi": {"type": "boolean", "default": True, "label": "pi-H3 fast sampling", "description": "pi-H3 1.5 distilled path (2-4 steps). Off = PDD or full base sampling below."},
+        "pi_steps": {"type": "select", "options": [4, 2], "default": 4, "label": "Steps (pi-H3)", "description": "4 is finer, 2 is about twice as fast."},
         "steps": {"type": "integer", "default": 20, "min": 4, "max": 60, "label": "Steps (base)", "description": "Used when PDD fast sampling is off."},
         "pdd_steps": {"type": "integer", "default": 8, "min": 2, "max": 16, "label": "Steps (PDD)", "description": "Used on the distilled fast path."},
         "pdd": {"type": "boolean", "default": True, "label": "PDD fast sampling", "description": "Distilled 8-step LoRA path. Off = full base sampling (slower, sometimes finer)."},
     },
     "image-image-gen-video": {
+        "pi": {"type": "boolean", "default": True, "label": "pi-H3 fast sampling", "description": "pi-H3 1.5 distilled path (2-4 steps). Off = PDD or full base sampling below."},
+        "pi_steps": {"type": "select", "options": [4, 2], "default": 4, "label": "Steps (pi-H3)", "description": "4 is finer, 2 is about twice as fast."},
         "steps": {"type": "integer", "default": 20, "min": 4, "max": 60, "label": "Steps (base)", "description": "Used when PDD fast sampling is off."},
         "pdd_steps": {"type": "integer", "default": 8, "min": 2, "max": 16, "label": "Steps (PDD)", "description": "Used on the distilled fast path."},
         "pdd": {"type": "boolean", "default": True, "label": "PDD fast sampling", "description": "Distilled 8-step LoRA path. Off = full base sampling (slower, sometimes finer)."},
@@ -169,21 +191,21 @@ TONGFLOW_SLOT_PARAMS = {
 }
 
 COMFY = "/opt/ComfyUI"
-# The commit tagged v0.35.0 (2026-09-09) — the first published release to
-# carry the whole run of H3 work that only master had for three weeks. Pinned
-# by SHA rather than tag name so a moved tag cannot change the build.
-#   #15808  tokenizer special tokens — H3's tokenizer_config declares <d>,
-#           </d>, <|cutoff|>, <|lyrics_*|>, <|caption_*|> but tokenizer.json
-#           does not, so `<d>` used to tokenize as three ordinary characters
-#           and dialogue markup silently did nothing.
-#   #15908  PDD acceleration LoRAs (see the H3_PDD block below).
-#   #15975  Fun ControlNet as a model patch, #16020 lets it coexist with
-#           reference conditioning (unused here so far).
-#   #16065  VAE optional / text-encoder-only references.
-#   #16103  removes the `v = v.clone()` memory workaround that cost up to 4x
-#           at full resolution (#15665). The build asserts it stays gone.
-#   #15988  denoise mask fix.
-COMFY_COMMIT = "40c4fcdf513a4523e39d54a9d391908af8df8171"  # v0.35.0
+# The commit tagged v0.48.0 (2026-12-09). Pinned by SHA rather than tag name
+# so a moved tag cannot change the build. What this plugin relies on, by the
+# release that brought it:
+#   v0.35.0  #15808 H3 tokenizer special tokens (<d> dialogue markup),
+#            #15908 PDD head-bank LoRAs, #16103 removes the `v = v.clone()`
+#            memory workaround (the build asserts it stays gone).
+#   v0.42.3  #17239 PDD head LoRAs applied to the PDD head banks.
+#   >=0.45   required by ComfyUI-piFlow (pi-H3) below.
+#   v0.48.0  #17988 spark-attn selection on BlockSparseAttention, #18298
+#            MLP chunking (lower H3 peak VRAM), #18317 text_and_audio sinks.
+COMFY_COMMIT = "96489a738aa2b10cf8505d63348543d5d9e0595a"  # v0.48.0
+# Lakonik/ComfyUI-piFlow v1.4.3 (Apache-2.0, 2026-12-02): pi-H3 1.5 nodes
+# (Load LakonLab Adapter, pi-Flow Scheduler, DWD Decode). Its README asks to
+# remove any other pi-H3 / pi-Flow extension first; this image has none.
+PIFLOW_COMMIT = "f259c78d494b16536626617104383ec0d88c0960"
 # Kablex/ComfyUI-Ref2VA-VSA (Apache-2.0), 2026-09-16 tensor-lifetime fix.
 REF2VA_VSA_COMMIT = "1b370329b174"
 COMFY_MODELS = "/models/comfyui"
@@ -260,6 +282,31 @@ PDD_REF2VA_LORA = (
     os.environ.get("H3_PDD_REF2VA_LORA")
     or "MiniMax-H3-Ref2VA-Acc-8Step_pruned_comfy.safetensors"
 ).strip()
+# pi-H3 1.5 (Lakonik/pi-H3, MiniMax H3 community licence like the base
+# weights). FL2VA only — there is no Ref2VA adapter. Not a LoRA: "Load
+# LakonLab Adapter" patches the backbone and, for the DWD variants, adds a
+# pixel head that predicts the frames at the last step ("DWD Decode"), so the
+# video VAE never decodes. Sampling is plain Euler on the pi-Flow schedule
+# (max_raw_t 1.0, final_step_size_scale 0.5 for both step counts, per the
+# official 1.5 workflows) at H3's native 12/3 shifts. pi-H3 1.5 rewards long
+# prompts in the official H3 format; short ones can come out worse than PDD.
+_PI_ENV = (os.environ.get("H3_PI") or "").strip().lower()
+if _PI_ENV in ("1", "true", "on") and TURBO:
+    raise RuntimeError(
+        "H3_PI cannot be combined with H3_TURBO: both claim the FL2VA slots. "
+        "Pick one and re-deploy."
+    )
+PI = (not TURBO) if _PI_ENV == "" else _PI_ENV in ("1", "true", "on")
+PI_STEPS = int(os.environ.get("H3_PI_STEPS") or 4)
+if PI_STEPS not in (2, 4):
+    raise ValueError(f"H3_PI_STEPS must be 2 or 4, got {PI_STEPS}")
+PI_ADAPTERS = {
+    2: "pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors",
+    4: "pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors",
+}
+PI_MAX_RAW_T = 1.0
+PI_FINAL_STEP_SCALE = 0.5
+
 # AV sigma shifts, set on the sampling model via MiniMaxH3SigmaShift like the
 # official LightX2V workflows. These are a property of the active LoRA, not a
 # global: the 768p variants were distilled on a shift-6 video schedule while
@@ -294,16 +341,28 @@ def _shifts(lora: Optional[str]) -> tuple[float, float]:
 # tuning of the kijai SolAttnPatch it replaced (that node crashes the server
 # on cu130 torch). ComfyUI #16382 reports artifacts from core sparse attention
 # stacked on a merged turbo LoRA; our PDD A/B (2026-10-06) showed none.
-ATTN_BACKENDS = ("core", "vsa", "dense")
+ATTN_BACKENDS = ("core", "spark", "vsa", "dense")
 ATTN = (os.environ.get("H3_ATTN") or "core").strip().lower()
 if ATTN not in ATTN_BACKENDS:
     raise ValueError(f"H3_ATTN must be one of {ATTN_BACKENDS}, got {ATTN!r}")
+PI_ATTN = (os.environ.get("H3_PI_ATTN") or "dense").strip().lower()
+if PI_ATTN not in ("core", "spark", "dense"):
+    raise ValueError(f"H3_PI_ATTN must be core, spark or dense, got {PI_ATTN!r}")
 SPARSE_TAU = 1.5
 SPARSE_WINDOW = (0.1, 0.95)
 SPARSE_MIN_TOKENS = 4096
 # H3 has 50 DiT blocks. Core's parser reads "-1" as block 1, so the last
 # block is spelled out.
 CORE_DENSE_BLOCKS = "0-2,49"
+# Spark-Attn (v0.48 core): percent of key blocks each query block keeps
+# exactly; the rest reach it as one weighted summary key. Node default.
+SPARK_KEEP_PERCENT = 20.0
+# On the 2-4 step pi-H3 path every step matters, so sparse attention covers
+# the whole schedule and extra_tokens stays off — the pi-H3 1.5 workflows'
+# settings (extra_tokens left block seams in pi-H3 videos, ComfyUI-piFlow
+# v1.4.1 changelog).
+PI_SPARSE = {"tau": 1.0, "window": (0.0, 1.0), "dense_blocks": "0,1",
+             "min_tokens": 12288, "extra_tokens": 0}
 VSA_GATE = "fasth3_vsa_gate.safetensors"
 VSA_SPARSITY = float(os.environ.get("H3_VSA_SPARSITY") or 0.70)
 
@@ -374,8 +433,15 @@ image = (
         f"{COMFY}/custom_nodes/ComfyUI-Ref2VA-VSA && "
         f"git -C {COMFY}/custom_nodes/ComfyUI-Ref2VA-VSA "
         f"checkout {REF2VA_VSA_COMMIT}",
+        # pi-H3 nodes. Its imports are all covered by ComfyUI's requirements.
+        f"git init {COMFY}/custom_nodes/ComfyUI-piFlow && "
+        f"git -C {COMFY}/custom_nodes/ComfyUI-piFlow remote add origin "
+        f"https://github.com/Lakonik/ComfyUI-piFlow.git && "
+        f"git -C {COMFY}/custom_nodes/ComfyUI-piFlow fetch --depth 1 origin "
+        f"{PIFLOW_COMMIT} && "
+        f"git -C {COMFY}/custom_nodes/ComfyUI-piFlow checkout FETCH_HEAD",
     )
-    .pip_install("tongflow==1.0.0", "fastapi[standard]")
+    .pip_install("tongflow==1.1.1", "fastapi[standard]")
     # Modal re-imports this module inside the container, so every module-level
     # os.environ.get() above reads the *container's* environment rather than
     # the shell that ran `modal deploy`. Without baking them in, each H3_* knob
@@ -469,12 +535,25 @@ def _seed(value: object) -> int:
 _AUDIO_EXT = {"audio/wav": "wav", "audio/x-wav": "wav", "audio/mpeg": "mp3", "audio/flac": "flac"}
 
 
+def _pi_accel() -> dict:
+    steps = int(_adv("pi_steps", PI_STEPS))
+    if steps not in PI_ADAPTERS:
+        raise ValueError(f"pi_steps must be 2 or 4, got {steps}")
+    return {"distill_lora": None, "distill_steps": steps,
+            "pi_adapter": PI_ADAPTERS[steps]}
+
+
 def _accel(fl2va: bool) -> dict:
-    """Which distill LoRA (if any) this graph runs, and at how many steps.
-    PDD and turbo are mutually exclusive, enforced at import. The hidden
-    per-run ``distill`` param ("pdd" | "turbo" | "base") overrides the deploy
-    choice so bench.py can A/B every family on one warm container."""
+    """Which distillation (if any) this graph runs, and at how many steps.
+    pi-H3 (FL2VA only) comes first, then PDD / turbo, which are mutually
+    exclusive, enforced at import. The hidden per-run ``distill`` param
+    ("pi" | "pdd" | "turbo" | "base") overrides the deploy choice so bench.py
+    can A/B every family on one warm container."""
     distill = _adv("distill", "")
+    if distill == "pi":
+        if not fl2va:
+            raise ValueError("pi-H3 has no Ref2VA adapter; use pdd, turbo or base")
+        return _pi_accel()
     if distill == "pdd":
         return {"distill_lora": PDD_FL2VA_LORA if fl2va else PDD_REF2VA_LORA,
                 "distill_steps": PDD_STEPS}
@@ -484,7 +563,9 @@ def _accel(fl2va: bool) -> dict:
     if distill == "base":
         return {"distill_lora": None, "distill_steps": 0}
     if distill:
-        raise ValueError(f"distill must be pdd, turbo or base, got {distill!r}")
+        raise ValueError(f"distill must be pi, pdd, turbo or base, got {distill!r}")
+    if fl2va and PI and _adv("pi", True):
+        return _pi_accel()
     if PDD and _adv("pdd", True):
         return {"distill_lora": PDD_FL2VA_LORA if fl2va else PDD_REF2VA_LORA,
                 "distill_steps": PDD_STEPS}
@@ -495,28 +576,34 @@ def _accel(fl2va: bool) -> dict:
     return {"distill_lora": None, "distill_steps": 0}
 
 
-def _attention_node(wf: dict, model_src: str) -> str:
+def _attention_node(wf: dict, model_src: str, pi: bool = False) -> str:
     """Add the run's attention backend (node "50") after ``model_src`` and
-    return the node the sampler should read the model from."""
-    attn = str(_adv("attn", ATTN)).strip().lower()
-    if attn == "core":
-        wf["50"] = {
-            "class_type": "BlockSparseAttention",
-            "inputs": {
-                "model": [model_src, 0],
-                # DynamicCombo: the option key, then its inputs dot-prefixed.
-                "selection": "sol-attn",
-                "selection.tau": SPARSE_TAU,
-                "start_percent": SPARSE_WINDOW[0],
-                "end_percent": SPARSE_WINDOW[1],
-                "dense_blocks": CORE_DENSE_BLOCKS,
-                "min_tokens": SPARSE_MIN_TOKENS,
-                "extra_tokens": 256,
-                "sink_conditioning": "exact_kv_and_rows",
-                "verbose": False,
-            },
-        }
+    return the node the sampler should read the model from. The pi-H3 path
+    has its own default (dense) and sparse settings (PI_SPARSE)."""
+    attn = str(_adv("attn", PI_ATTN if pi else ATTN)).strip().lower()
+    if attn in ("core", "spark"):
+        inputs: dict[str, Any] = {"model": [model_src, 0]}
+        # DynamicCombo: the option key, then its inputs dot-prefixed.
+        if attn == "core":
+            inputs["selection"] = "sol-attn"
+            inputs["selection.tau"] = PI_SPARSE["tau"] if pi else SPARSE_TAU
+        else:
+            inputs["selection"] = "spark-attn"
+            inputs["selection.keep_percent"] = SPARK_KEEP_PERCENT
+        window = PI_SPARSE["window"] if pi else SPARSE_WINDOW
+        inputs.update({
+            "start_percent": window[0],
+            "end_percent": window[1],
+            "dense_blocks": PI_SPARSE["dense_blocks"] if pi else CORE_DENSE_BLOCKS,
+            "min_tokens": PI_SPARSE["min_tokens"] if pi else SPARSE_MIN_TOKENS,
+            "extra_tokens": PI_SPARSE["extra_tokens"] if pi else 256,
+            "sink_conditioning": "exact_kv_and_rows",
+            "verbose": False,
+        })
+        wf["50"] = {"class_type": "BlockSparseAttention", "inputs": inputs}
     elif attn == "vsa":
+        if pi:
+            raise ValueError("attn=vsa is a Ref2VA gate; use core, spark or dense with pi-H3")
         # Brings its own attention override and refuses to stack on another,
         # so it replaces the core sparse patch rather than following it.
         wf["50"] = {
@@ -535,7 +622,8 @@ def _attention_node(wf: dict, model_src: str) -> str:
 
 
 def _sampling_stack(wf: dict, cond_node: str, latent_node_slot: tuple, seed: int,
-                    distill_lora: Optional[str] = None, distill_steps: int = 0) -> None:
+                    distill_lora: Optional[str] = None, distill_steps: int = 0,
+                    pi_adapter: Optional[str] = None) -> None:
     """Shared tail of both graphs: loaders are added by the callers; this wires
     the official template's custom sampling stack + AV decode + mp4 mux.
     The attention backend (core sparse by default) is picked by _attention_node.
@@ -545,9 +633,22 @@ def _sampling_stack(wf: dict, cond_node: str, latent_node_slot: tuple, seed: int
     ``distill_steps`` plain Euler on the
     ``simple`` schedule — the uniform-grid contract the LoRAs were distilled
     on. Model chain mirrors the official LightX2V workflows:
-    UNETLoader -> [LoraLoaderModelOnly] -> MiniMaxH3SigmaShift -> [attention]."""
+    UNETLoader -> [LoraLoaderModelOnly] -> MiniMaxH3SigmaShift -> [attention].
+
+    With ``pi_adapter`` set (pi-H3 1.5, mirroring its official DWD workflow):
+    UNETLoader -> Load LakonLab Adapter -> MiniMaxH3SigmaShift (12/3) ->
+    [attention], sampled with Euler on the pi-Flow schedule for
+    ``distill_steps`` steps, and the frames come from DWD Decode instead of
+    the video VAE. Audio still goes through the audio VAE."""
     model_src = "1"
-    if distill_lora:
+    if pi_adapter:
+        wf["49"] = {
+            "class_type": "Load LakonLab Adapter",
+            "inputs": {"model": ["1", 0], "adapter_name": pi_adapter,
+                       "adapter_strength": 1.0},
+        }
+        model_src = "49"
+    elif distill_lora:
         wf["49"] = {
             "class_type": "LoraLoaderModelOnly",
             "inputs": {
@@ -563,18 +664,27 @@ def _sampling_stack(wf: dict, cond_node: str, latent_node_slot: tuple, seed: int
         "inputs": {"model": [model_src, 0],
                    "shift_video": shift_video, "shift_audio": shift_audio},
     }
-    model_src = _attention_node(wf, "51")
+    model_src = _attention_node(wf, "51", pi=bool(pi_adapter))
     wf["6"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}}
     wf["7"] = {
         "class_type": "KSamplerSelect",
-        "inputs": {"sampler_name": "euler" if distill_lora else "res_multistep"},
+        "inputs": {"sampler_name": "euler" if (distill_lora or pi_adapter)
+                   else "res_multistep"},
     }
-    wf["8"] = {
-        "class_type": "BasicScheduler",
-        "inputs": {"model": [model_src, 0], "scheduler": "simple",
-                   "steps": _adv("pdd_steps", distill_steps) if distill_lora else _adv("steps", STEPS),
-                   "denoise": 1.0},
-    }
+    if pi_adapter:
+        wf["8"] = {
+            "class_type": "pi-Flow Scheduler",
+            "inputs": {"model": [model_src, 0], "steps": distill_steps,
+                       "min_raw_t": 0.0, "max_raw_t": PI_MAX_RAW_T,
+                       "final_step_size_scale": PI_FINAL_STEP_SCALE},
+        }
+    else:
+        wf["8"] = {
+            "class_type": "BasicScheduler",
+            "inputs": {"model": [model_src, 0], "scheduler": "simple",
+                       "steps": _adv("pdd_steps", distill_steps) if distill_lora else _adv("steps", STEPS),
+                       "denoise": 1.0},
+        }
     wf["9"] = {
         "class_type": "BasicGuider",
         "inputs": {"model": [model_src, 0], "conditioning": [cond_node, 0]},
@@ -589,7 +699,11 @@ def _sampling_stack(wf: dict, cond_node: str, latent_node_slot: tuple, seed: int
             "latent_image": list(latent_node_slot),
         },
     }
-    wf["13"] = {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["3", 0]}}
+    wf["13"] = (
+        {"class_type": "DWD Decode", "inputs": {"samples": ["12", 0]}}
+        if pi_adapter else
+        {"class_type": "VAEDecode", "inputs": {"samples": ["12", 0], "vae": ["3", 0]}}
+    )
     wf["14"] = {"class_type": "VAEDecodeAudio", "inputs": {"samples": ["12", 0], "vae": ["4", 0]}}
     wf["15"] = {
         "class_type": "CreateVideo",
@@ -782,7 +896,9 @@ class Inference:
         for flag, on, lora in (("H3_TURBO", TURBO, TURBO_LORA),
                                ("H3_TURBO_REF", TURBO_REF, TURBO_REF_LORA),
                                ("H3_PDD", PDD, PDD_FL2VA_LORA),
-                               ("H3_PDD", PDD, PDD_REF2VA_LORA)):
+                               ("H3_PDD", PDD, PDD_REF2VA_LORA),
+                               ("H3_PI", PI, PI_ADAPTERS[2]),
+                               ("H3_PI", PI, PI_ADAPTERS[4])):
             if on and not os.path.isfile(
                 os.path.join(COMFY_MODELS, "loras", lora)
             ):
@@ -832,6 +948,15 @@ class Inference:
                 raise RuntimeError(
                     f"{cls} missing from ComfyUI {COMFY_COMMIT[:12]} — bump COMFY_COMMIT"
                 )
+        # ComfyUI only logs a custom node that fails to import; with pi-H3 on,
+        # that would surface as a rejected graph on the first FL2VA request.
+        if PI:
+            for cls in ("Load LakonLab Adapter", "pi-Flow Scheduler", "DWD Decode"):
+                if cls not in info:
+                    raise RuntimeError(
+                        f"{cls} missing: ComfyUI-piFlow {PIFLOW_COMMIT[:12]} did not "
+                        "load — see the ComfyUI log\n" + _tail_log()
+                    )
         print(
             f"[h3-timing] comfy {COMFY_COMMIT[:12]} ready in "
             f"{time.monotonic() - t0:.0f}s "
@@ -842,6 +967,7 @@ class Inference:
             + " turbo_ref="
             + (f"on/{TURBO_REF_STEPS}step" if TURBO_REF else "off")
             + f" pdd={'on/' + str(PDD_STEPS) + 'step' if PDD else 'off'}"
+            + f" pi={'on/' + str(PI_STEPS) + 'step/' + PI_ATTN if PI else 'off'}"
             + f" attn={ATTN}"
             + ") — weights load lazily on the first graph",
             flush=True,
@@ -896,9 +1022,11 @@ class Inference:
         w, h = _canvas(width, height)
         frames = _frames_from_duration(duration)
         a = _accel(fl2va=True)
+        pi = a.get("pi_adapter")
         print(f"[h3-timing] request fl2va {w}x{h} {frames}f "
               f"steps={a['distill_steps'] or STEPS} "
-              f"lora={a['distill_lora'] or 'none'} attn={_adv('attn', ATTN)}",
+              f"{'pi=' + pi if pi else 'lora=' + (a['distill_lora'] or 'none')} "
+              f"attn={_adv('attn', PI_ATTN if pi else ATTN)}",
               flush=True)
         first_fn = self._write_input("first.png", first) if first else None
         last_fn = self._write_input("last.png", last) if last else None

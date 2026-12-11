@@ -3,7 +3,7 @@
 Self-hosted [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) for
 [TongFlow](https://github.com/tong-io/tongflow): 33B omni-modal video
 generation with **native stereo audio** (24 fps, 768 short edge, ~5–15 s),
-served from headless ComfyUI (native H3 nodes, no custom node packs) on
+served from headless ComfyUI (native H3 nodes plus ComfyUI-piFlow for pi-H3) on
 [Modal](https://modal.com), using the
 [Comfy-Org optimized weights](https://huggingface.co/Comfy-Org/MiniMax-H3)
 (pruned int8 ConvRot, ~63 GB total instead of 498 GB full precision).
@@ -22,6 +22,10 @@ plain speed or cost, fal's hosted H3 Max wins outright.
 | `images-gen-video` | Ref2VA | text + ≤9 reference images |
 | `audio-image-gen-video` | Ref2VA | image + audio (duration follows the audio) |
 | `refs-gen-video` **(default)** | Ref2VA omni-reference | text + ≤9 images + ≤3 videos + ≤3 audio clips (≤12 files; audio never alone) |
+
+The three FL2VA slots sample with **pi-H3 1.5** (4 steps, no video VAE decode,
+see below); the three Ref2VA slots with the **PDD 8-step** LoRA. Both can be
+switched off per run under the node's Advanced section.
 
 Output is always a single `video/mp4` with the stereo track muxed in.
 
@@ -74,6 +78,8 @@ Weights land on the shared `models` Modal volume under `/models/comfyui/`:
 | `loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` | 2.0 GB |
 | `loras/MiniMax-H3-FL2VA-Acc-8Step_pruned_comfy.safetensors` | 1.7 GB |
 | `loras/MiniMax-H3-Ref2VA-Acc-8Step_pruned_comfy.safetensors` | 1.7 GB |
+| `loras/pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` | 2.2 GB |
+| `loras/pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors` | 2.2 GB |
 
 ### When to use this plugin
 
@@ -173,12 +179,40 @@ is **derived from the active LoRA** — 6/3 for the 768p-trained variants, 12/3
 un-distilled path. `H3_SHIFT_VIDEO` / `H3_SHIFT_AUDIO` override that, and are
 only needed for a LoRA `deploy.py` does not know about.
 
+**`H3_PI` is the FL2VA default: pi-H3 1.5** —
+[Lakonik/pi-H3](https://huggingface.co/Lakonik/pi-H3) (shipped 2026-12-02,
+MiniMax H3 community licence like the base weights), run through
+[ComfyUI-piFlow](https://github.com/Lakonik/ComfyUI-piFlow) v1.4.3 (pinned by
+SHA, needs ComfyUI ≥ 0.45). It distills FL2VA into a **2- or 4-step**
+generator, and its DWD head predicts the video pixels at the last step, so the
+video VAE only encodes first/last frames and never decodes. The graph mirrors
+the official `pi-H3-1_5-DWD` workflow: `Load LakonLab Adapter` →
+`MiniMaxH3SigmaShift` (12/3) → Euler on `pi-Flow Scheduler` (`max_raw_t` 1.0,
+`final_step_size_scale` 0.5) → `DWD Decode`; audio still goes through the
+audio VAE. There is no Ref2VA adapter, so the Ref2VA slots stay on PDD.
+
+- `H3_PI_STEPS` (4) picks the adapter; the node's Advanced section offers 4 or
+  2 per run, and a **pi-H3 fast sampling** toggle that hands the run back to
+  PDD / base.
+- `H3_PI_ATTN` (**dense**): the pi-H3 authors report that ComfyUI's built-in
+  Sol-Attn, which quantizes, visibly degrades pi-H3. `spark` (ComfyUI v0.48's
+  Spark-Attn selection, which they rate closest to dense) and `core` are there
+  to A/B with `bench.py`; neither has been judged by eye on this deploy yet.
+  Their recommended Spark-H3 binary ships for SM86/89/120 only, not B200's
+  SM100, so it is not used.
+- pi-H3 1.5 is **prompt-sensitive**: long prompts in the official H3 format
+  (above) do best, short or loose ones can come out worse than PDD.
+- Authors' numbers (B200, 1344×768, 5 s): 2-step 3.8 s, 4-step 7.3 s with
+  their Spark-Attn. Not yet measured here.
+- `H3_TURBO=1` also takes the FL2VA slots, so it switches pi-H3 off;
+  `H3_PI=1` together with `H3_TURBO=1` raises at deploy time.
+
 ## Test runbook (run these yourself — every step below bills Modal)
 
 Use the venv modal client (`sdk/.venv/bin/modal` from the tongflow repo) with
 `MODAL_TOKEN_ID` / `MODAL_TOKEN_SECRET` exported, from this plugin directory.
 
-### 1. Download weights (~65 GB, CPU-only, one-off)
+### 1. Download weights (~70 GB, CPU-only, one-off)
 
 ```bash
 modal run download.py::download
@@ -200,7 +234,9 @@ modal deploy deploy.py
 Then trigger any generation (step 3) and watch `modal app logs
 tongflow-modal-minimax-h3`. Boot asserts the H3 node classes exist in
 `/object_info` — a `MiniMaxH3ImageToVideo missing` error means the pinned
-ComfyUI tag is wrong, not a weights problem. If B200 is unavailable / queues
+ComfyUI tag is wrong, not a weights problem; a `Load LakonLab Adapter
+missing` error means ComfyUI-piFlow failed to import (the log tail says why).
+If B200 is unavailable / queues
 badly, set `H3_GPU=H100` + `H3_TEXT_ENCODER_VARIANT=int8`, re-run download,
 and re-deploy.
 
@@ -255,11 +291,13 @@ entry (`rm ~/.tongflow/modal-cache/tongflow-modal-minimax-h3.json`) or running
 
 ### 6. Attention backend A/B (`bench.py`)
 
-`H3_ATTN` picks what sits between the sigma shift and the sampler:
+`H3_ATTN` picks what sits between the sigma shift and the sampler (the pi-H3
+path has its own `H3_PI_ATTN`, default `dense`):
 
 | `attn` | Node | Notes |
 | --- | --- | --- |
 | `core` (default) | ComfyUI `BlockSparseAttention`, sol-attn mode | first-party since v0.35.0 (#16072); replaced kijai's SolAttnPatch, which crashes the server on cu130 torch |
+| `spark` | ComfyUI `BlockSparseAttention`, spark-attn mode (keep 20%) | v0.48 (#17988); key-grouped blocks, rated closer to dense than sol-attn by the pi-H3 authors. Not measured here yet |
 | `vsa` | Kablex `Ref2VAVSAGatePatch` | transplants FastH3's trained VSA gate. Experimental, needs the 3.6 GB gate; in our A/B it pulled the scene toward the reference photo and ran the audio hot |
 | `dense` | none | quality reference |
 
@@ -280,8 +318,8 @@ disables comfy-kitchen's whole CUDA backend, so its optimized ops and the
 core sparse node fall back to slow paths without an error. The image build
 now asserts cu130+.
 
-`bench.py` runs a matrix of `<attn>/<distill>` (`distill` = `pdd` / `turbo` /
-`base`) on **one** deploy, same seed, through hidden per-run params — no
+`bench.py` runs a matrix of `<attn>/<distill>` (`distill` = `pi` / `pdd` /
+`turbo` / `base`; `pi` is FL2VA-only) on **one** deploy, same seed, through hidden per-run params — no
 redeploy between configs. It uses its own container pool (1 container, 30 s
 scaledown), so the production pool's 2 s scaledown is untouched.
 
@@ -292,8 +330,11 @@ python bench.py --image ref.png --prompt "<Picture 1> ..."          # shows the 
 python bench.py --image ref.png --prompt "<Picture 1> ..." --yes    # bills Modal
 ```
 
-Default matrix: `core/pdd` (cold warm-up, run on seed+1 so ComfyUI's cache
-cannot answer the repeat), `core/pdd`, `vsa/pdd`, `vsa/turbo`, `dense/pdd`.
+Default matrix for `--slot refs`: `core/pdd` (cold warm-up, run on seed+1 so
+ComfyUI's cache cannot answer the repeat), `core/pdd`, `spark/pdd`,
+`vsa/pdd`, `dense/pdd`. For `--slot t2v` (the pi-H3 A/B): `dense/pi`
+(warm-up), `dense/pi`, `spark/pi`, `core/pi`, `core/pdd`; add `--pi-steps 2`
+for the 2-step adapter. Give it a long prompt in the H3 format.
 Check each clip by eye, not just the timing: ComfyUI #16382 reports ripple
 artifacts from core sparse attention stacked on a merged turbo LoRA (not
 reproduced with PDD so far). `results.json` also records the decoded audio
@@ -317,10 +358,17 @@ levels (`mean_volume: -inf` = silent track).
 
 ## Known gaps / notes
 
-- **ComfyUI is pinned to `40c4fcdf`, the commit tagged v0.35.0** (2026-09-09)
-  — the first published release carrying the whole run of H3 work that only
-  master had for three weeks. Pinned by SHA rather than tag name so a moved
-  tag cannot change the build:
+- **ComfyUI is pinned to `96489a73`, the commit tagged v0.48.0**
+  (2026-12-09), pinned by SHA rather than tag name so a moved tag cannot
+  change the build. Since v0.35.0 it adds what this plugin uses: PDD head
+  LoRAs applied to the PDD head banks (#17239, v0.42.3), the ≥ 0.45 floor
+  ComfyUI-piFlow needs, Spark-Attn on `BlockSparseAttention` (#17988), MLP
+  chunking that lowers H3 peak VRAM (#18298) and `text_and_audio` sinks
+  (#18317). H3 context windows (#17425/#17993) and the latent upscaler
+  (#17412) also landed but are not wired up: the plugin's clips stay inside
+  the trained 5–15 s range. **The v0.48 bump is not yet run on GPU**: A/B one
+  PDD Ref2VA clip (timing and audio) against the v0.35 numbers above. Still
+  holding from v0.35.0:
   - **#15808** tokenizer special tokens. H3's `tokenizer_config` declares
     `<d>`, `</d>`, `<|cutoff|>`, `<|lyrics_*|>`, `<|caption_*|>` but
     `tokenizer.json` does not, so `<d>` used to tokenize as three ordinary
